@@ -378,6 +378,158 @@ namespace Eval {
 
 namespace {
 
+	inline int abs_i(int x) {
+		return x < 0 ? -x : x;
+	}
+
+	inline bool in_palace(Color c, Square s) {
+		int rr = int(relative_rank(c, s));
+		int f = int(file_of(s));
+		return rr <= int(RANK_2) && f >= int(FILE_D) && f <= int(FILE_F);
+	}
+
+	int opening_theory_side_score(const Position& pos, Color us) {
+
+		const Color them = (us == WHITE ? BLACK : WHITE);
+		int score = 0;
+		Square s;
+
+		const Square* kn = pos.list<KNIGHT>(us);
+		while ((s = *kn++) != SQ_NONE)
+		{
+			int rr = int(relative_rank(us, s));
+			int f = int(file_of(s));
+			if (rr > int(RANK_1))
+				score += 4;
+			if (rr > int(RANK_2))
+				score += 1;
+			if (f >= int(FILE_D) && f <= int(FILE_F))
+				score += 2;
+		}
+
+		const Square* ca = pos.list<CANNON>(us);
+		while ((s = *ca++) != SQ_NONE)
+		{
+			int rr = int(relative_rank(us, s));
+			int f = int(file_of(s));
+			if (rr > int(RANK_1))
+				score += 3;
+			if (f == int(FILE_E))
+				score += 3;
+			else if (f >= int(FILE_D) && f <= int(FILE_F))
+				score += 1;
+		}
+
+		const Square* ro = pos.list<ROOK>(us);
+		while ((s = *ro++) != SQ_NONE)
+		{
+			int rr = int(relative_rank(us, s));
+			int f = int(file_of(s));
+			if (rr > int(RANK_0) || (f != int(FILE_A) && f != int(FILE_I)))
+				score += 2;
+			if (f >= int(FILE_D) && f <= int(FILE_F))
+				score += 1;
+		}
+
+		int guard = pos.count<ADVISOR>(us) + pos.count<BISHOP>(us);
+		score += guard * 2;
+
+		Square k = pos.king_square(us);
+		if (in_palace(us, k))
+			score += 3;
+		if (file_of(k) == FILE_E)
+			score += 2;
+
+		const Square* pa = pos.list<PAWN>(us);
+		while ((s = *pa++) != SQ_NONE)
+		{
+			int rr = int(relative_rank(us, s));
+			int f = int(file_of(s));
+			if (f == int(FILE_E) && rr >= int(RANK_4))
+				score += 2;
+			if ((f == int(FILE_A) || f == int(FILE_I)) && rr >= int(RANK_5))
+				score -= 1;
+		}
+
+		Square enemyKing = pos.king_square(them);
+		int enemyFile = int(file_of(enemyKing));
+
+		ro = pos.list<ROOK>(us);
+		while ((s = *ro++) != SQ_NONE)
+			if (int(file_of(s)) == enemyFile)
+				score += 2;
+
+		ca = pos.list<CANNON>(us);
+		while ((s = *ca++) != SQ_NONE)
+			if (int(file_of(s)) == enemyFile)
+				score += 2;
+
+		return score;
+	}
+
+	int endgame_theory_side_score(const Position& pos, Color us) {
+
+		const Color them = (us == WHITE ? BLACK : WHITE);
+		int score = 0;
+		Square s;
+
+		int guard = pos.count<ADVISOR>(us) + pos.count<BISHOP>(us);
+		score += guard * 3;
+
+		Square k = pos.king_square(us);
+		int kFileDist = abs_i(int(file_of(k)) - int(FILE_E));
+		int kRelRank = int(relative_rank(us, k));
+		score += (2 - std::min(2, kFileDist)) * 2;
+		score += kRelRank * 2;
+		if (in_palace(us, k))
+			score += 2;
+
+		Square enemyKing = pos.king_square(them);
+		int enemyFile = int(file_of(enemyKing));
+
+		const Square* pa = pos.list<PAWN>(us);
+		while ((s = *pa++) != SQ_NONE)
+		{
+			int rr = int(relative_rank(us, s));
+			int f = int(file_of(s));
+			if (rr >= int(RANK_5))
+			{
+				score += 4 + (rr - int(RANK_5));
+				if (abs_i(f - enemyFile) <= 1)
+					score += 2;
+			}
+		}
+
+		const Square* ro = pos.list<ROOK>(us);
+		while ((s = *ro++) != SQ_NONE)
+		{
+			int rr = int(relative_rank(us, s));
+			if (int(file_of(s)) == enemyFile)
+			{
+				score += 4;
+				if (rr >= int(RANK_4))
+					score += 1;
+			}
+		}
+
+		const Square* ca = pos.list<CANNON>(us);
+		while ((s = *ca++) != SQ_NONE)
+		{
+			int rr = int(relative_rank(us, s));
+			if (int(file_of(s)) == enemyFile)
+			{
+				score += 3;
+				if (rr >= int(RANK_4))
+					score += 1;
+			}
+		}
+
+		int enemyGuard = pos.count<ADVISOR>(them) + pos.count<BISHOP>(them);
+		score += (4 - enemyGuard) * 2;
+
+		return score;
+	}
+
 	template<bool Trace>
 	Value do_evaluate(const Position& pos, Value& margin) {
 
@@ -459,83 +611,20 @@ namespace {
 
 			if (phase > PHASE_MIDGAME / 2 && HumanOpeningTheoryEval > 0)
 			{
-				int devW = 0, devB = 0;
-				Square s;
-
-				const Square* wKn = pos.list<KNIGHT>(WHITE);
-				while ((s = *wKn++) != SQ_NONE)
-				{
-					if (relative_rank(WHITE, s) > RANK_1)
-						devW += 2;
-					if (file_of(s) >= FILE_D && file_of(s) <= FILE_F)
-						devW += 1;
-				}
-
-				const Square* wCa = pos.list<CANNON>(WHITE);
-				while ((s = *wCa++) != SQ_NONE)
-				{
-					if (relative_rank(WHITE, s) > RANK_1)
-						devW += 2;
-					if (file_of(s) >= FILE_D && file_of(s) <= FILE_F)
-						devW += 1;
-				}
-
-				const Square* bKn = pos.list<KNIGHT>(BLACK);
-				while ((s = *bKn++) != SQ_NONE)
-				{
-					if (relative_rank(BLACK, s) > RANK_1)
-						devB += 2;
-					if (file_of(s) >= FILE_D && file_of(s) <= FILE_F)
-						devB += 1;
-				}
-
-				const Square* bCa = pos.list<CANNON>(BLACK);
-				while ((s = *bCa++) != SQ_NONE)
-				{
-					if (relative_rank(BLACK, s) > RANK_1)
-						devB += 2;
-					if (file_of(s) >= FILE_D && file_of(s) <= FILE_F)
-						devB += 1;
-				}
-
-				Value openingTerm = Value((devW - devB) * (2 + HumanOpeningTheoryEval / 16));
+				int openingScore = opening_theory_side_score(pos, WHITE)
+					- opening_theory_side_score(pos, BLACK);
+				int openingWeight = 8 + HumanOpeningTheoryEval / 6;
+				Value openingTerm = Value((openingScore * openingWeight) / 8);
 				theory += make_score(openingTerm, openingTerm / 2);
 			}
 
 			if (phase < PHASE_MIDGAME / 2 && HumanEndgameTheoryEval > 0)
 			{
-				int passedW = 0, passedB = 0;
-				Square s;
-
-				const Square* wP = pos.list<PAWN>(WHITE);
-				while ((s = *wP++) != SQ_NONE)
-					if (pos.pawn_is_passed(WHITE, s))
-						passedW++;
-
-				const Square* bP = pos.list<PAWN>(BLACK);
-				while ((s = *bP++) != SQ_NONE)
-					if (pos.pawn_is_passed(BLACK, s))
-						passedB++;
-
-				Square kw = pos.king_square(WHITE);
-				Square kb = pos.king_square(BLACK);
-
-				int kwFileDist = int(file_of(kw)) - int(FILE_E);
-				if (kwFileDist < 0) kwFileDist = -kwFileDist;
-				int kbFileDist = int(file_of(kb)) - int(FILE_E);
-				if (kbFileDist < 0) kbFileDist = -kbFileDist;
-
-				int kwRankDist = int(relative_rank(WHITE, kw)) - int(RANK_4);
-				if (kwRankDist < 0) kwRankDist = -kwRankDist;
-				int kbRankDist = int(relative_rank(BLACK, kb)) - int(RANK_4);
-				if (kbRankDist < 0) kbRankDist = -kbRankDist;
-
-				int kingActW = kwFileDist + kwRankDist;
-				int kingActB = kbFileDist + kbRankDist;
-
-				Value endTerm = Value((passedW - passedB) * (4 + HumanEndgameTheoryEval / 10)
-					+ (kingActB - kingActW) * (2 + HumanEndgameTheoryEval / 20));
-				theory += make_score(endTerm / 2, endTerm);
+				int endScore = endgame_theory_side_score(pos, WHITE)
+					- endgame_theory_side_score(pos, BLACK);
+				int endWeight = 8 + HumanEndgameTheoryEval / 5;
+				Value endTerm = Value((endScore * endWeight) / 8);
+				theory += make_score(endTerm / 3, endTerm);
 			}
 
 			score += theory;

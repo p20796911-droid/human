@@ -90,6 +90,8 @@ void init(OptionsMap& o) {
   o["Human Strength Compensation"] = Option(70, 0, 100);
   o["Human Opening Theory"]       = Option(80, 0, 100);
   o["Human Endgame Theory"]       = Option(80, 0, 100);
+  o["Target Win Rate"]            = Option(55, 5, 95);
+  o["Win Rate Stats File"]        = Option("human_winrate.cfg");
   o["Emergency Move Horizon"]      = Option(40, 0, 50);
   o["Emergency Base Time"]         = Option(50, 0, 30000);
   o["Emergency Move Time"]         = Option(20, 0, 5000);

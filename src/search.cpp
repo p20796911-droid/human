@@ -23,6 +23,8 @@
 #include <cstring>
 #include <iostream>
 #include <sstream>
+#include <deque>
+#include <fstream>
 
 #include "book.h"
 #include "evaluate.h"
@@ -97,6 +99,18 @@ namespace {
   int HumanOpeningTheory = 0;
   int HumanEndgameTheory = 0;
 
+  bool WinRateStateLoaded = false;
+  bool LastSearchEvalValid = false;
+  bool GameHadSearch = false;
+  Value LastSearchEval = VALUE_NONE;
+  long long TotalGames = 0;
+  long long TotalWins = 0;
+  std::deque<int> RecentResults;
+  std::deque<int> RecentFinalEvals;
+  std::string WinRateStatePath;
+  double LastEstimatedWinRate = 0.5;
+  int LastTargetWinRate = 55;
+
   template <NodeType NT>
   Value search(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth, bool cutNode);
 
@@ -125,6 +139,17 @@ namespace {
     int level;
     Move best;
   };
+
+  int clamp_int(int v, int lo, int hi);
+  std::string trim_copy(const std::string& s);
+  long long to_ll(const std::string& s, long long dflt);
+  void parse_csv_ints(const std::string& s, std::deque<int>& out, int minv, int maxv);
+  void load_winrate_state_if_needed();
+  void save_winrate_state();
+  double current_winrate_estimate();
+  int classify_eval_as_win(Value eval);
+  void apply_target_winrate_controller();
+  void register_last_search_eval(Value eval);
 
   int human_move_appeal(const Position& pos, Move move);
   Move pick_humanized_move(const Position& pos, int depth);
@@ -191,6 +216,39 @@ size_t Search::perft(Position& pos, Depth depth) {
   return depth > ONE_PLY ? ::perft(pos, depth) : MoveList<LEGAL>(pos).size();
 }
 
+void Search::on_new_game() {
+
+  load_winrate_state_if_needed();
+
+  if (GameHadSearch && LastSearchEvalValid)
+  {
+      int result = classify_eval_as_win(LastSearchEval);
+      TotalGames += 1;
+      TotalWins += result;
+
+      RecentResults.push_back(result);
+      if (RecentResults.size() > 512)
+          RecentResults.pop_front();
+
+      RecentFinalEvals.push_back(int(LastSearchEval));
+      if (RecentFinalEvals.size() > 512)
+          RecentFinalEvals.pop_front();
+
+      save_winrate_state();
+
+      double rate = current_winrate_estimate();
+      sync_cout << "info string game-closed eval=" << int(LastSearchEval)
+                << " result=" << (result ? "win" : "loss")
+                << " winrate=" << int(rate * 100.0 + 0.5)
+                << " games=" << TotalGames
+                << sync_endl;
+  }
+
+  LastSearchEval = VALUE_NONE;
+  LastSearchEvalValid = false;
+  GameHadSearch = false;
+}
+
 /// Search::think() is the external interface to Challenger's search, and is
 /// called by the main thread when the program receives the UCI 'go' command. It
 /// searches from RootPos and at the end prints the "bestmove" to output.
@@ -208,6 +266,8 @@ void Search::think() {
   HumanStrengthComp = Options["Human Strength Compensation"];
   HumanOpeningTheory = Options["Human Opening Theory"];
   HumanEndgameTheory = Options["Human Endgame Theory"];
+
+  apply_target_winrate_controller();
 
   if (RootMoves.empty())
   {
@@ -242,6 +302,13 @@ void Search::think() {
 
   if (HumanStyle > 0 && !Options["UCI_AnalyseMode"])
   {
+      sync_cout << "info string winrate-control target=" << LastTargetWinRate
+                << " current=" << int(LastEstimatedWinRate * 100.0 + 0.5)
+                << " style=" << HumanStyle
+                << " risk=" << HumanRiskAppetite
+                << " comp=" << HumanStrengthComp
+                << sync_endl;
+
       Value styleMargin = VALUE_ZERO;
       Value staticEval = evaluate(RootPos, styleMargin);
       int swagger = (HumanStyle + HumanRiskAppetite) / 2;
@@ -304,6 +371,17 @@ void Search::think() {
       RootPos.do_move(RootMoves[0].pv[0], st);
       log << "\nPonder move: " << move_to_san(RootPos, RootMoves[0].pv[1]) << std::endl;
       RootPos.undo_move(RootMoves[0].pv[0]);
+  }
+
+  if (!RootMoves.empty())
+  {
+      Value finalEval = RootMoves[0].score;
+      if (finalEval == -VALUE_INFINITE || finalEval == VALUE_INFINITE || finalEval == VALUE_NONE)
+      {
+          Value fallbackMargin = VALUE_ZERO;
+          finalEval = evaluate(RootPos, fallbackMargin);
+      }
+      register_last_search_eval(finalEval);
   }
 
 finalize:
@@ -1570,9 +1648,222 @@ moves_loop: // When in check and at SpNode search starts from here
   }
 
 
+  int clamp_int(int v, int lo, int hi) {
+    return std::max(lo, std::min(hi, v));
+  }
+
+  std::string trim_copy(const std::string& s) {
+    size_t b = 0;
+    size_t e = s.size();
+    while (b < e && (s[b] == ' ' || s[b] == '\t')) ++b;
+    while (e > b && (s[e - 1] == ' ' || s[e - 1] == '\t')) --e;
+    return s.substr(b, e - b);
+  }
+
+  long long to_ll(const std::string& s, long long dflt) {
+    std::istringstream is(s);
+    long long v = dflt;
+    is >> v;
+    return is.fail() ? dflt : v;
+  }
+
+  void parse_csv_ints(const std::string& s, std::deque<int>& out, int minv, int maxv) {
+    std::istringstream is(s);
+    std::string tok;
+    while (std::getline(is, tok, ','))
+    {
+      tok = trim_copy(tok);
+      if (tok.empty())
+          continue;
+      int v = int(to_ll(tok, minv));
+      out.push_back(clamp_int(v, minv, maxv));
+      if (out.size() > 512)
+          out.pop_front();
+    }
+  }
+
+  void load_winrate_state_if_needed() {
+
+    std::string path = (std::string)Options["Win Rate Stats File"];
+    if (path.empty())
+        path = "human_winrate.cfg";
+
+    if (WinRateStateLoaded && path == WinRateStatePath)
+        return;
+
+    WinRateStateLoaded = true;
+    WinRateStatePath = path;
+    TotalGames = 0;
+    TotalWins = 0;
+    RecentResults.clear();
+    RecentFinalEvals.clear();
+
+    std::ifstream in(path.c_str());
+    if (!in.good())
+        return;
+
+    std::string line;
+    while (std::getline(in, line))
+    {
+      if (!line.empty() && line[line.size() - 1] == '\r')
+          line.erase(line.size() - 1);
+
+      size_t eq = line.find('=');
+      if (eq == std::string::npos)
+          continue;
+
+      std::string key = trim_copy(line.substr(0, eq));
+      std::string val = trim_copy(line.substr(eq + 1));
+
+      if (key == "total_games")
+          TotalGames = std::max(0LL, to_ll(val, 0));
+      else if (key == "total_wins")
+          TotalWins = std::max(0LL, to_ll(val, 0));
+      else if (key == "recent_results")
+          parse_csv_ints(val, RecentResults, 0, 1);
+      else if (key == "recent_evals")
+          parse_csv_ints(val, RecentFinalEvals, -VALUE_MATE, VALUE_MATE);
+    }
+
+    if (TotalWins > TotalGames)
+        TotalWins = TotalGames;
+  }
+
+  void save_winrate_state() {
+
+    if (!WinRateStateLoaded || WinRateStatePath.empty())
+        return;
+
+    std::ofstream out(WinRateStatePath.c_str(), std::ios::out | std::ios::trunc);
+    if (!out.good())
+        return;
+
+    out << "version=1\n";
+    out << "total_games=" << TotalGames << "\n";
+    out << "total_wins=" << TotalWins << "\n";
+
+    out << "recent_results=";
+    for (size_t i = 0; i < RecentResults.size(); ++i)
+    {
+      if (i) out << ',';
+      out << RecentResults[i];
+    }
+    out << "\nrecent_evals=";
+    for (size_t i = 0; i < RecentFinalEvals.size(); ++i)
+    {
+      if (i) out << ',';
+      out << RecentFinalEvals[i];
+    }
+    out << "\n";
+  }
+
+  double current_winrate_estimate() {
+
+    double overall = TotalGames > 0 ? double(TotalWins) / double(TotalGames) : 0.5;
+    if (RecentResults.empty())
+        return overall;
+
+    int n = int(RecentResults.size());
+    int recentN = std::min(n, 40);
+    int recentWins = 0;
+    for (int i = n - recentN; i < n; ++i)
+        recentWins += RecentResults[size_t(i)];
+
+    double recent = recentN > 0 ? double(recentWins) / double(recentN) : overall;
+    double w = recentN >= 12 ? 0.65 : 0.35;
+    return overall * (1.0 - w) + recent * w;
+  }
+
+  int classify_eval_as_win(Value eval) {
+
+    int e = int(eval);
+    if (std::abs(e) >= VALUE_MATE_IN_MAX_PLY)
+        return 1;
+
+    // Advantage or mate => win; equal/disadvantage => loss
+    return e > PawnValueMg ? 1 : 0;
+  }
+
+  void apply_target_winrate_controller() {
+
+    load_winrate_state_if_needed();
+
+    int baseStyle = HumanStyle;
+    int baseRisk = HumanRiskAppetite;
+    int basePrune = HumanPruningBias;
+    int baseComp = HumanStrengthComp;
+
+    LastTargetWinRate = Options["Target Win Rate"];
+    LastEstimatedWinRate = current_winrate_estimate();
+
+    double target = LastTargetWinRate / 100.0;
+    double diff = LastEstimatedWinRate - target;
+    double deadband = 0.04;
+    double mag = 0.0;
+    int sign = 0;
+    if (diff > deadband)
+    {
+      sign = 1;
+      mag = (diff - deadband) / 0.35;
+    }
+    else if (diff < -deadband)
+    {
+      sign = -1;
+      mag = (-diff - deadband) / 0.35;
+    }
+    mag = std::min(1.0, std::max(0.0, mag));
+
+    double confidence = std::min(1.0, double(std::min(60LL, TotalGames)) / 20.0);
+    mag *= confidence;
+
+    int adj = int(mag * (12 + baseStyle / 3));
+
+    static RKISS wrRng;
+    int jitter = int(wrRng.rand<unsigned>() % 5) - 2;
+
+    if (sign > 0)
+    {
+      HumanStyle = clamp_int(baseStyle + adj + std::max(0, jitter), 0, 100);
+      HumanRiskAppetite = clamp_int(baseRisk + adj / 2 + jitter, 0, 100);
+      HumanPruningBias = clamp_int(basePrune + adj / 2, 0, 100);
+      HumanStrengthComp = clamp_int(baseComp - adj - std::max(0, jitter), 0, 100);
+    }
+    else if (sign < 0)
+    {
+      HumanStyle = clamp_int(baseStyle - adj + std::min(0, jitter), 0, 100);
+      HumanRiskAppetite = clamp_int(baseRisk - adj / 2 + jitter, 0, 100);
+      HumanPruningBias = clamp_int(basePrune - adj / 3, 0, 100);
+      HumanStrengthComp = clamp_int(baseComp + adj + std::max(0, -jitter), 0, 100);
+    }
+    else
+    {
+      HumanStyle = clamp_int(baseStyle + jitter, 0, 100);
+      HumanRiskAppetite = clamp_int(baseRisk + jitter / 2, 0, 100);
+      HumanPruningBias = basePrune;
+      HumanStrengthComp = baseComp;
+    }
+  }
+
+  void register_last_search_eval(Value eval) {
+    LastSearchEval = eval;
+    LastSearchEvalValid = true;
+    GameHadSearch = true;
+  }
+
+  inline bool in_palace_square(Color c, Square s) {
+    int rr = int(relative_rank(c, s));
+    int f = int(file_of(s));
+    return rr <= int(RANK_2) && f >= int(FILE_D) && f <= int(FILE_F);
+  }
+
   int human_move_appeal(const Position& pos, Move move) {
 
     int score = 0;
+
+    Color us = pos.side_to_move();
+    Color them = ~us;
+    Square from = from_sq(move);
+    Square to = to_sq(move);
 
     bool givesCheck = move_is_check(pos, move);
     bool isCapture = pos.is_capture(move);
@@ -1581,6 +1872,14 @@ moves_loop: // When in check and at SpNode search starts from here
     int phase = Material::game_phase(pos);
     bool opening = phase > (PHASE_MIDGAME * 2) / 3;
     bool endgame = phase < PHASE_MIDGAME / 3;
+
+    int fromR = int(relative_rank(us, from));
+    int toR = int(relative_rank(us, to));
+    int fromF = int(file_of(from));
+    int toF = int(file_of(to));
+
+    Square enemyKing = pos.king_square(them);
+    int enemyKingFile = int(file_of(enemyKing));
 
     if (givesCheck)
         score += 18;
@@ -1596,49 +1895,85 @@ moves_loop: // When in check and at SpNode search starts from here
             score -= 24;
     }
 
-    if (pos.is_passed_pawn_push(move))
-        score += 10;
-
-    if (!isCapture && !givesCheck)
+    if (moved == PAWN && toR >= int(RANK_5))
     {
-        int fromR = relative_rank(pos.side_to_move(), from_sq(move));
-        int toR = relative_rank(pos.side_to_move(), to_sq(move));
-        if (toR > fromR)
-            score += 4;
-
-        // Opening theory: prefer development and central influence
-        if (opening && HumanOpeningTheory > 0)
-        {
-            if ((moved == KNIGHT || moved == CANNON || moved == ROOK) && fromR <= RANK_2 && toR > fromR)
-                score += 2 + HumanOpeningTheory / 20;
-
-            int file = file_of(to_sq(move));
-            if (file >= FILE_D && file <= FILE_F)
-                score += 1 + HumanOpeningTheory / 25;
-        }
+        score += 6;
+        if (std::abs(toF - enemyKingFile) <= 1)
+            score += 2;
     }
 
     if (!isCapture && moved == KING)
         score -= 12;
 
-    // Endgame theory: king activity and passed pawn guidance
-    if (endgame && HumanEndgameTheory > 0)
-    {
-        if (moved == KING)
-        {
-            int toFileDist = std::abs(int(file_of(to_sq(move))) - int(FILE_E));
-            int fromFileDist = std::abs(int(file_of(from_sq(move))) - int(FILE_E));
-            if (toFileDist < fromFileDist)
-                score += 2 + HumanEndgameTheory / 25;
+    if (!isCapture && !givesCheck && toR > fromR)
+        score += 3;
 
-            int fromR = relative_rank(pos.side_to_move(), from_sq(move));
-            int toR = relative_rank(pos.side_to_move(), to_sq(move));
-            if (toR > fromR)
-                score += 1 + HumanEndgameTheory / 30;
+    if (opening && HumanOpeningTheory > 0)
+    {
+        int scale = 1 + HumanOpeningTheory / 25;
+
+        if ((moved == KNIGHT || moved == CANNON)
+            && fromR <= int(RANK_1)
+            && toR > fromR)
+            score += 2 * scale;
+
+        if (moved == ROOK
+            && (fromR == int(RANK_0) || fromF == int(FILE_A) || fromF == int(FILE_I))
+            && (toR > fromR || (toF >= int(FILE_D) && toF <= int(FILE_F))))
+            score += 1 + scale;
+
+        if (moved == CANNON && toF == int(FILE_E))
+            score += 1 + scale;
+
+        if ((moved == ADVISOR || moved == BISHOP)
+            && toR <= int(RANK_2)
+            && in_palace_square(us, to))
+            score += scale;
+
+        if (moved == PAWN)
+        {
+            if (toF == int(FILE_E) && toR >= int(RANK_4))
+                score += 1 + scale;
+            if ((toF == int(FILE_A) || toF == int(FILE_I)) && toR >= int(RANK_5))
+                score -= 1 + scale / 2;
         }
 
-        if (pos.is_passed_pawn_push(move))
-            score += 2 + HumanEndgameTheory / 20;
+        if ((moved == ROOK || moved == CANNON) && toF == enemyKingFile)
+            score += 1 + scale;
+
+        if (moved == KING)
+        {
+            if (toF == int(FILE_E))
+                score += 1;
+            else if (fromF == int(FILE_E) && toF != int(FILE_E))
+                score -= 2;
+        }
+    }
+
+    if (endgame && HumanEndgameTheory > 0)
+    {
+        int scale = 1 + HumanEndgameTheory / 20;
+
+        if (moved == KING)
+        {
+            int toFileDist = std::abs(toF - int(FILE_E));
+            int fromFileDist = std::abs(fromF - int(FILE_E));
+            if (toFileDist < fromFileDist)
+                score += 1 + scale;
+
+            if (toR > fromR && toR <= int(RANK_2))
+                score += 1 + scale;
+        }
+
+        if (moved == PAWN && toR >= int(RANK_5))
+        {
+            score += 1 + scale;
+            if (toF == enemyKingFile)
+                score += 1;
+        }
+
+        if ((moved == ROOK || moved == CANNON) && toF == enemyKingFile)
+            score += 2 + scale;
     }
 
     return score;
