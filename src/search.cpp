@@ -90,6 +90,13 @@ namespace {
   GainsStats Gains;
   CountermovesStats Countermoves;
 
+  int HumanStyle = 0;
+  int HumanRiskAppetite = 0;
+  int HumanPruningBias = 0;
+  int HumanStrengthComp = 0;
+  int HumanOpeningTheory = 0;
+  int HumanEndgameTheory = 0;
+
   template <NodeType NT>
   Value search(Position& pos, Stack* ss, Value alpha, Value beta, Depth depth, bool cutNode);
 
@@ -118,6 +125,9 @@ namespace {
     int level;
     Move best;
   };
+
+  int human_move_appeal(const Position& pos, Move move);
+  Move pick_humanized_move(const Position& pos, int depth);
 
 } // namespace
 
@@ -192,6 +202,13 @@ void Search::think() {
   RootColor = RootPos.side_to_move();
   TimeMgr.init(Limits, RootPos.game_ply(), RootColor);
 
+  HumanStyle = Options["Human Style"];
+  HumanRiskAppetite = Options["Human Risk Appetite"];
+  HumanPruningBias = Options["Human Pruning Bias"];
+  HumanStrengthComp = Options["Human Strength Compensation"];
+  HumanOpeningTheory = Options["Human Opening Theory"];
+  HumanEndgameTheory = Options["Human Endgame Theory"];
+
   if (RootMoves.empty())
   {
       RootMoves.push_back(MOVE_NONE);
@@ -223,6 +240,20 @@ void Search::think() {
   else
       DrawValue[WHITE] = DrawValue[BLACK] = VALUE_DRAW;
 
+  if (HumanStyle > 0 && !Options["UCI_AnalyseMode"])
+  {
+      Value styleMargin = VALUE_ZERO;
+      Value staticEval = evaluate(RootPos, styleMargin);
+      int swagger = (HumanStyle + HumanRiskAppetite) / 2;
+      int disdainCp = std::max(2, swagger / 8);
+
+      if (staticEval > Value(PawnValueMg))
+      {
+          DrawValue[ RootColor] = DrawValue[ RootColor] - Value(disdainCp);
+          DrawValue[~RootColor] = DrawValue[~RootColor] + Value(disdainCp);
+      }
+  }
+
   if (Options["Write Search Log"])
   {
       Log log(Options["Search Log Filename"]);
@@ -248,7 +279,6 @@ void Search::think() {
                   Limits.nodes ? 2 * TimerResolution
                                : 100;
 
-  Value margin = VALUE_ZERO;
   //for (size_t i = 0; i < RootMoves.size(); ++i)
   //{
 	 // sync_cout<< i << " " << "legalmove " << move_to_uci(RootMoves[i].pv[0], RootPos.is_chess960()) <<" " <<"score "<<(int)evaluate(RootPos, margin)<< sync_endl;
@@ -424,6 +454,10 @@ namespace {
         // Do we need to pick now the sub-optimal best move ?
         if (skill.enabled() && skill.time_to_pick(depth))
             skill.pick_move();
+
+        Move humanPick = pick_humanized_move(pos, depth);
+        if (humanPick != MOVE_NONE)
+            std::swap(RootMoves[0], *std::find(RootMoves.begin(), RootMoves.end(), humanPick));
 
         if (Options["Write Search Log"])
         {
@@ -893,8 +927,19 @@ moves_loop: // When in check and at SpNode search starts from here
           &&  bestValue > VALUE_MATED_IN_MAX_PLY)
       {
           // Move count based pruning
+          int humanFutilityThreshold = FutilityMoveCounts[improving][depth];
+          if (HumanStyle > 0 && HumanPruningBias > 0)
+          {
+              int tighten = (HumanStyle * HumanPruningBias) / 500;
+              humanFutilityThreshold = std::max(2, humanFutilityThreshold - tighten);
+
+              // Tactical compensation to preserve strength
+              if (HumanStrengthComp > 0 && (givesCheck || dangerous))
+                  humanFutilityThreshold += HumanStrengthComp / 25;
+          }
+
           if (   depth < 16 * ONE_PLY
-              && moveCount >= FutilityMoveCounts[improving][depth]
+              && moveCount >= humanFutilityThreshold
               && (!threatMove || !refutes(pos, move, threatMove)))
           {
               if (SpNode)
@@ -971,6 +1016,16 @@ moves_loop: // When in check and at SpNode search starts from here
 
           if (move == countermoves[0] || move == countermoves[1])
               ss->reduction = std::max(DEPTH_ZERO, ss->reduction-ONE_PLY);
+
+          if (HumanStyle > 0 && HumanPruningBias > 0 && !dangerous)
+          {
+              int humanExtraReduction = (HumanStyle * HumanPruningBias) / 2500;
+              if (humanExtraReduction > 0)
+                  ss->reduction = Depth(ss->reduction + humanExtraReduction * ONE_PLY);
+          }
+
+          if (HumanStrengthComp > 0 && (givesCheck || captureOrPromotion || move == ttMove))
+              ss->reduction = std::max(DEPTH_ZERO, Depth(ss->reduction - ONE_PLY));
 
           Depth d = std::max(newDepth - ss->reduction, ONE_PLY);
           if (SpNode)
@@ -1514,6 +1569,177 @@ moves_loop: // When in check and at SpNode search starts from here
     return false;
   }
 
+
+  int human_move_appeal(const Position& pos, Move move) {
+
+    int score = 0;
+
+    bool givesCheck = move_is_check(pos, move);
+    bool isCapture = pos.is_capture(move);
+    PieceType moved = type_of(pos.piece_moved(move));
+
+    int phase = Material::game_phase(pos);
+    bool opening = phase > (PHASE_MIDGAME * 2) / 3;
+    bool endgame = phase < PHASE_MIDGAME / 3;
+
+    if (givesCheck)
+        score += 18;
+
+    if (isCapture)
+    {
+        int see = pos.see_sign(move);
+        if (see > 0)
+            score += 14;
+        else if (see == 0)
+            score += 6;
+        else
+            score -= 24;
+    }
+
+    if (pos.is_passed_pawn_push(move))
+        score += 10;
+
+    if (!isCapture && !givesCheck)
+    {
+        int fromR = relative_rank(pos.side_to_move(), from_sq(move));
+        int toR = relative_rank(pos.side_to_move(), to_sq(move));
+        if (toR > fromR)
+            score += 4;
+
+        // Opening theory: prefer development and central influence
+        if (opening && HumanOpeningTheory > 0)
+        {
+            if ((moved == KNIGHT || moved == CANNON || moved == ROOK) && fromR <= RANK_2 && toR > fromR)
+                score += 2 + HumanOpeningTheory / 20;
+
+            int file = file_of(to_sq(move));
+            if (file >= FILE_D && file <= FILE_F)
+                score += 1 + HumanOpeningTheory / 25;
+        }
+    }
+
+    if (!isCapture && moved == KING)
+        score -= 12;
+
+    // Endgame theory: king activity and passed pawn guidance
+    if (endgame && HumanEndgameTheory > 0)
+    {
+        if (moved == KING)
+        {
+            int toFileDist = std::abs(int(file_of(to_sq(move))) - int(FILE_E));
+            int fromFileDist = std::abs(int(file_of(from_sq(move))) - int(FILE_E));
+            if (toFileDist < fromFileDist)
+                score += 2 + HumanEndgameTheory / 25;
+
+            int fromR = relative_rank(pos.side_to_move(), from_sq(move));
+            int toR = relative_rank(pos.side_to_move(), to_sq(move));
+            if (toR > fromR)
+                score += 1 + HumanEndgameTheory / 30;
+        }
+
+        if (pos.is_passed_pawn_push(move))
+            score += 2 + HumanEndgameTheory / 20;
+    }
+
+    return score;
+  }
+
+  Move pick_humanized_move(const Position& pos, int depth) {
+
+    static RKISS rk;
+
+    if (HumanStyle <= 0 || RootMoves.size() < 2 || depth < 8)
+        return MOVE_NONE;
+
+    Value bestScore = RootMoves[0].score;
+    if (std::abs(int(bestScore)) >= VALUE_MATE_IN_MAX_PLY)
+        return MOVE_NONE;
+
+    int baseTolerance = 12 + HumanStyle / 7 + HumanRiskAppetite / 12 + HumanStrengthComp / 20;
+    if (bestScore > Value(PawnValueMg))
+        baseTolerance += 8 + HumanRiskAppetite / 10;
+    if (bestScore < Value(-PawnValueMg))
+        baseTolerance = std::max(8, baseTolerance - 4);
+    baseTolerance = std::min(baseTolerance, 60);
+
+    int phase = Material::game_phase(pos);
+    bool opening = phase > (PHASE_MIDGAME * 2) / 3;
+    bool endgame = phase < PHASE_MIDGAME / 3;
+
+    int trapChance = 2 + HumanStyle / 10 + HumanRiskAppetite / 20;
+    if (bestScore > Value(2 * PawnValueMg))
+        trapChance += 3;
+    if (opening)
+        trapChance += HumanOpeningTheory / 25;
+    if (endgame)
+        trapChance = std::max(1, trapChance - HumanEndgameTheory / 40);
+    trapChance = std::min(trapChance, 20);
+
+    int errorChance = HumanStyle / 20;
+    if (bestScore > Value(3 * PawnValueMg))
+        errorChance += 1;
+    if (endgame)
+        errorChance = std::max(0, errorChance - HumanEndgameTheory / 25);
+    errorChance = std::min(errorChance, 6);
+
+    size_t bestTrapIdx = RootMoves.size();
+    int bestTrapScore = -1000000;
+
+    for (size_t i = 1; i < RootMoves.size(); ++i)
+    {
+        int delta = int(bestScore - RootMoves[i].score);
+        if (delta < 0 || delta > baseTolerance)
+            continue;
+
+        int appeal = human_move_appeal(pos, RootMoves[i].pv[0]);
+        if (appeal <= 0)
+            continue;
+
+        int trapScore = appeal * 8 - delta * 3 + int(rk.rand<unsigned>() % 9);
+        if (trapScore > bestTrapScore)
+        {
+            bestTrapScore = trapScore;
+            bestTrapIdx = i;
+        }
+    }
+
+    if (bestTrapIdx != RootMoves.size()
+        && int(rk.rand<unsigned>() % 100) < trapChance)
+        return RootMoves[bestTrapIdx].pv[0];
+
+    // Occasional bounded human-like mistake: only from near-best candidates
+    if (int(rk.rand<unsigned>() % 100) < errorChance
+        && bestScore > Value(-2 * PawnValueMg))
+    {
+        int errorTolerance = std::min(baseTolerance + 14, 70);
+        size_t bestErrIdx = RootMoves.size();
+        int bestErrScore = -1000000;
+
+        for (size_t i = 1; i < RootMoves.size(); ++i)
+        {
+            int delta = int(bestScore - RootMoves[i].score);
+            if (delta < baseTolerance / 3 || delta > errorTolerance)
+                continue;
+
+            Move m = RootMoves[i].pv[0];
+            if (pos.is_capture(m) && pos.see_sign(m) < 0)
+                continue;
+
+            int appeal = human_move_appeal(pos, m);
+            int errScore = appeal * 4 + delta + int(rk.rand<unsigned>() % 13);
+            if (errScore > bestErrScore)
+            {
+                bestErrScore = errScore;
+                bestErrIdx = i;
+            }
+        }
+
+        if (bestErrIdx != RootMoves.size())
+            return RootMoves[bestErrIdx].pv[0];
+    }
+
+    return MOVE_NONE;
+  }
 
   // When playing with strength handicap choose best move among the MultiPV set
   // using a statistical rule dependent on 'level'. Idea by Heinz van Saanen.

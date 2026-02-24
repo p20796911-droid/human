@@ -94,6 +94,12 @@ namespace {
 	enum { Mobility, PawnStructure, PassedPawns, Space, KingDangerUs, KingDangerThem, PieceStructure };
 	Score Weights[7];
 
+	int HumanStyleEval = 0;
+	int HumanRiskEval = 0;
+	int HumanCompEval = 0;
+	int HumanOpeningTheoryEval = 0;
+	int HumanEndgameTheoryEval = 0;
+
 	typedef Value V;
 #define S(mg, eg) make_score(mg, eg)
 
@@ -308,6 +314,12 @@ namespace Eval {
 		Weights[KingDangerThem] = weight_option("Aggressiveness", "Aggressiveness", WeightsInternal[KingDangerThem]);
 		Weights[PieceStructure] = weight_option("Piece Structure", "Piece Structure", WeightsInternal[PieceStructure]);
 
+		HumanStyleEval = Options["Human Style"];
+		HumanRiskEval = Options["Human Risk Appetite"];
+		HumanCompEval = Options["Human Strength Compensation"];
+		HumanOpeningTheoryEval = Options["Human Opening Theory"];
+		HumanEndgameTheoryEval = Options["Human Endgame Theory"];
+
 		const int MaxSlope = 30;
 		const int Peak = 1280;
 
@@ -440,12 +452,118 @@ namespace {
 		// Evaluate piece structure for both sides,
 		score +=  evaluate_structure<WHITE, Trace>(pos, ei) - evaluate_structure<BLACK, Trace>(pos, ei);
 
+		if (HumanStyleEval > 0 && (HumanOpeningTheoryEval > 0 || HumanEndgameTheoryEval > 0))
+		{
+			int phase = ei.mi->game_phase();
+			Score theory = SCORE_ZERO;
+
+			if (phase > PHASE_MIDGAME / 2 && HumanOpeningTheoryEval > 0)
+			{
+				int devW = 0, devB = 0;
+				Square s;
+
+				const Square* wKn = pos.list<KNIGHT>(WHITE);
+				while ((s = *wKn++) != SQ_NONE)
+				{
+					if (relative_rank(WHITE, s) > RANK_1)
+						devW += 2;
+					if (file_of(s) >= FILE_D && file_of(s) <= FILE_F)
+						devW += 1;
+				}
+
+				const Square* wCa = pos.list<CANNON>(WHITE);
+				while ((s = *wCa++) != SQ_NONE)
+				{
+					if (relative_rank(WHITE, s) > RANK_1)
+						devW += 2;
+					if (file_of(s) >= FILE_D && file_of(s) <= FILE_F)
+						devW += 1;
+				}
+
+				const Square* bKn = pos.list<KNIGHT>(BLACK);
+				while ((s = *bKn++) != SQ_NONE)
+				{
+					if (relative_rank(BLACK, s) > RANK_1)
+						devB += 2;
+					if (file_of(s) >= FILE_D && file_of(s) <= FILE_F)
+						devB += 1;
+				}
+
+				const Square* bCa = pos.list<CANNON>(BLACK);
+				while ((s = *bCa++) != SQ_NONE)
+				{
+					if (relative_rank(BLACK, s) > RANK_1)
+						devB += 2;
+					if (file_of(s) >= FILE_D && file_of(s) <= FILE_F)
+						devB += 1;
+				}
+
+				Value openingTerm = Value((devW - devB) * (2 + HumanOpeningTheoryEval / 16));
+				theory += make_score(openingTerm, openingTerm / 2);
+			}
+
+			if (phase < PHASE_MIDGAME / 2 && HumanEndgameTheoryEval > 0)
+			{
+				int passedW = 0, passedB = 0;
+				Square s;
+
+				const Square* wP = pos.list<PAWN>(WHITE);
+				while ((s = *wP++) != SQ_NONE)
+					if (pos.pawn_is_passed(WHITE, s))
+						passedW++;
+
+				const Square* bP = pos.list<PAWN>(BLACK);
+				while ((s = *bP++) != SQ_NONE)
+					if (pos.pawn_is_passed(BLACK, s))
+						passedB++;
+
+				Square kw = pos.king_square(WHITE);
+				Square kb = pos.king_square(BLACK);
+
+				int kwFileDist = int(file_of(kw)) - int(FILE_E);
+				if (kwFileDist < 0) kwFileDist = -kwFileDist;
+				int kbFileDist = int(file_of(kb)) - int(FILE_E);
+				if (kbFileDist < 0) kbFileDist = -kbFileDist;
+
+				int kwRankDist = int(relative_rank(WHITE, kw)) - int(RANK_4);
+				if (kwRankDist < 0) kwRankDist = -kwRankDist;
+				int kbRankDist = int(relative_rank(BLACK, kb)) - int(RANK_4);
+				if (kbRankDist < 0) kbRankDist = -kbRankDist;
+
+				int kingActW = kwFileDist + kwRankDist;
+				int kingActB = kbFileDist + kbRankDist;
+
+				Value endTerm = Value((passedW - passedB) * (4 + HumanEndgameTheoryEval / 10)
+					+ (kingActB - kingActW) * (2 + HumanEndgameTheoryEval / 20));
+				theory += make_score(endTerm / 2, endTerm);
+			}
+
+			score += theory;
+		}
+
 		// Scale winning side if position is more drawish that what it appears
 		ScaleFactor sf = eg_value(score) > VALUE_DRAW ? ei.mi->scale_factor(pos, WHITE)
 			: ei.mi->scale_factor(pos, BLACK); 
 
-		margin = margins[pos.side_to_move()];
 		Value v = interpolate(score, ei.mi->game_phase(), sf);
+
+		if (HumanStyleEval > 0)
+		{
+			// Push practical play and compensate with larger uncertainty margin
+			Value extraMargin = Value(8 + (HumanStyleEval * (120 - HumanRiskEval)) / 40 + HumanCompEval / 3);
+			margins[WHITE] += extraMargin;
+			margins[BLACK] += extraMargin;
+
+			if (v > Value(2 * PawnValueMg))
+				v += Value((HumanStyleEval + HumanRiskEval) / 5);
+			else if (v < Value(-2 * PawnValueMg))
+				v -= Value((HumanStyleEval + (100 - HumanRiskEval)) / 8);
+
+			if (v < Value(PawnValueMg / 2) && v > Value(-PawnValueMg / 2))
+				v = Value(int(v) * (100 - HumanStyleEval / 5) / 100);
+		}
+
+		margin = margins[pos.side_to_move()];
 
 		// In case of tracing add all single evaluation contributions for both white and black
 		if (Trace)
